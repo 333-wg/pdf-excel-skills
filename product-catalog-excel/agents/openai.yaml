@@ -1,0 +1,4 @@
+interface:
+  display_name: "商品图册 Excel"
+  short_description: "将商品图片、PDF、PPT、表格或文字资料整理为后台可导入的标准商品图册 Excel。"
+  default_prompt: "请根据我提供的商品资料，识别商品信息和图片，生成标准商品图册模板和商品图册分类模板。"
