@@ -1,7 +1,10 @@
 .deps-python/
 work/
+work_tmp/
 product-catalog-excel/work/
 __pycache__/
+_tmp*.py
+tmp_*.py
 *.py[cod]
 .Python
 .venv/

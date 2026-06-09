@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Iterable
@@ -15,6 +16,16 @@ def configure_utf8_output() -> None:
 
 
 configure_utf8_output()
+
+
+MAX_VISUAL_CROP_ATTEMPTS = 2
+CROP_RETRY_FLAGS = {
+    "small_image",
+    "small_side",
+    "extreme_aspect_ratio",
+    "blank_or_single_color",
+    "tiny_content_region",
+}
 
 
 def import_pillow():
@@ -67,6 +78,9 @@ def extract_page_images(fitz, doc, page, page_index: int, images_dir: Path) -> l
         height = int(extracted.get("height") or 0)
         image_path = images_dir / f"page_{page_index + 1:02d}_img_{image_index:02d}.{extension}"
         image_path.write_bytes(image_bytes)
+        page_rects = []
+        for rect in page.get_image_rects(xref):
+            page_rects.append([float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)])
         page_images.append(
             {
                 "xref": xref,
@@ -75,9 +89,44 @@ def extract_page_images(fitz, doc, page, page_index: int, images_dir: Path) -> l
                 "height": height,
                 "extension": extension,
                 "is_tiny_or_line_art": width * height < 2_500 or min(width, height) < 8,
+                "page_rects": page_rects,
             }
         )
     return page_images
+
+
+def extract_text_blocks(page) -> list[dict]:
+    blocks = []
+    for block in page.get_text("blocks"):
+        if len(block) < 5:
+            continue
+        text = " ".join(str(block[4]).split())
+        if not text:
+            continue
+        blocks.append(
+            {
+                "text": text,
+                "bbox": [float(block[0]), float(block[1]), float(block[2]), float(block[3])],
+            }
+        )
+    return blocks
+
+
+MODEL_LABEL_RE = re.compile(
+    r"(?:model|item\s*no\.?|sku|货号|型号|编号)\s*[:：]?\s*([A-Z0-9][A-Z0-9._/-]{2,})",
+    re.IGNORECASE,
+)
+
+
+def extract_model_candidates(text: str) -> list[dict]:
+    candidates = []
+    seen = set()
+    for match in MODEL_LABEL_RE.finditer(text):
+        value = match.group(1).strip(" .,:;，。；：")
+        if value and value not in seen:
+            seen.add(value)
+            candidates.append({"value": value, "source": "labeled_text", "confidence": 0.86})
+    return candidates
 
 
 def is_probably_full_page_image(
@@ -423,6 +472,122 @@ def find_product_box_in_card(
     )
 
 
+def audit_crop_image(crop) -> list[str]:
+    from image_audit import audit_dimensions, audit_visual_content
+
+    width, height = crop.size
+    flags = audit_dimensions(width, height)
+    flags.extend(audit_visual_content(crop))
+    return flags
+
+
+def requires_retry(flags: list[str]) -> bool:
+    return any(flag in CROP_RETRY_FLAGS for flag in flags)
+
+
+def expand_crop_for_retry(
+    crop_box: tuple[int, int, int, int],
+    card_box: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    left, top, right, bottom = crop_box
+    card_left, card_top, card_right, card_bottom = card_box
+    width = right - left
+    height = bottom - top
+    if width <= 0 or height <= 0:
+        return crop_box
+
+    target_width = max(width, 180)
+    target_height = max(height, 120)
+    if width / max(height, 1) > 4:
+        target_height = max(target_height, int(width / 3.2))
+    if height / max(width, 1) > 4:
+        target_width = max(target_width, int(height / 3.2))
+    if target_width * target_height < 30_000:
+        scale = (30_000 / max(target_width * target_height, 1)) ** 0.5
+        target_width = int(target_width * scale) + 1
+        target_height = int(target_height * scale) + 1
+
+    target_width = min(target_width, card_right - card_left)
+    target_height = min(target_height, card_bottom - card_top)
+    center_x = (left + right) / 2
+    center_y = (top + bottom) / 2
+
+    retry_left = int(round(center_x - target_width / 2))
+    retry_top = int(round(center_y - target_height / 2))
+    retry_right = retry_left + int(target_width)
+    retry_bottom = retry_top + int(target_height)
+
+    if retry_left < card_left:
+        retry_right += card_left - retry_left
+        retry_left = card_left
+    if retry_top < card_top:
+        retry_bottom += card_top - retry_top
+        retry_top = card_top
+    if retry_right > card_right:
+        retry_left -= retry_right - card_right
+        retry_right = card_right
+    if retry_bottom > card_bottom:
+        retry_top -= retry_bottom - card_bottom
+        retry_bottom = card_bottom
+
+    retry_left = max(card_left, retry_left)
+    retry_top = max(card_top, retry_top)
+    retry_right = min(card_right, retry_right)
+    retry_bottom = min(card_bottom, retry_bottom)
+    if retry_right <= retry_left or retry_bottom <= retry_top:
+        return crop_box
+    return retry_left, retry_top, retry_right, retry_bottom
+
+
+def crop_visual_candidate_with_limited_attempts(
+    image,
+    candidates_dir: Path,
+    page_number: int,
+    card_index: int,
+    product_box: tuple[int, int, int, int],
+    card_box: tuple[int, int, int, int],
+) -> dict | None:
+    previous_attempt_flags: list[str] = []
+    crop_box = product_box
+    for attempt in range(1, MAX_VISUAL_CROP_ATTEMPTS + 1):
+        crop = image.crop(crop_box)
+        flags = audit_crop_image(crop)
+        should_retry = requires_retry(flags)
+        if should_retry and attempt < MAX_VISUAL_CROP_ATTEMPTS:
+            previous_attempt_flags = flags
+            retry_box = expand_crop_for_retry(crop_box, card_box)
+            if retry_box == crop_box:
+                return None
+            crop_box = retry_box
+            continue
+        if should_retry:
+            return None
+
+        crop_path = candidates_dir / f"page_{page_number:02d}_candidate_{card_index:02d}_attempt_{attempt:02d}.png"
+        crop.save(crop_path)
+        width, height = crop.size
+        left, top, right, bottom = crop_box
+        return {
+            "path": str(crop_path),
+            "source_page": page_number,
+            "candidate_type": "visual_product_crop",
+            "width": width,
+            "height": height,
+            "crop_box": [left, top, right, bottom],
+            "card_box": list(card_box),
+            "crop_attempt": attempt,
+            "max_crop_attempts": MAX_VISUAL_CROP_ATTEMPTS,
+            "audit_flags": flags,
+            "previous_attempt_flags": previous_attempt_flags,
+            "confidence": 0.62 if attempt == 1 else 0.56,
+            "reason": (
+                "Image-only PDF page with full-page embedded bitmap; visual product crop candidate. "
+                f"Automatic crop attempt {attempt}/{MAX_VISUAL_CROP_ATTEMPTS}; review before assigning to a product."
+            ),
+        }
+    return None
+
+
 def detect_visual_product_candidates(
     page_path: Path,
     candidates_dir: Path,
@@ -440,27 +605,31 @@ def detect_visual_product_candidates(
         product_box = find_product_box_in_card(image, card_box)
         if not product_box:
             continue
-        left, top, right, bottom = product_box
-        if right <= left or bottom <= top:
-            continue
-        crop = image.crop(product_box)
-        crop_path = candidates_dir / f"page_{page_number:02d}_candidate_{card_index:02d}.jpg"
-        crop.save(crop_path, quality=94, optimize=True)
-        width, height = crop.size
-        candidates.append(
-            {
-                "path": str(crop_path),
-                "source_page": page_number,
-                "candidate_type": "visual_product_crop",
-                "width": width,
-                "height": height,
-                "crop_box": [left, top, right, bottom],
-                "card_box": list(card_box),
-                "confidence": 0.62,
-                "reason": "Image-only PDF page with full-page embedded bitmap; visual product crop candidate, review before assigning to a product.",
-            }
+        candidate = crop_visual_candidate_with_limited_attempts(
+            image,
+            candidates_dir,
+            page_number,
+            card_index,
+            product_box,
+            card_box,
         )
+        if candidate is None:
+            continue
+        candidates.append(candidate)
     return candidates
+
+def full_page_candidate_source(
+    rendered_page_path: Path,
+    page_width: float,
+    page_height: float,
+    embedded_images: list[dict],
+) -> Path:
+    if not is_probably_full_page_image(page_width, page_height, embedded_images):
+        return rendered_page_path
+    embedded_path = Path(str(embedded_images[0].get("path") or ""))
+    if embedded_path.exists():
+        return embedded_path
+    return rendered_page_path
 
 
 def render_pages(
@@ -469,6 +638,7 @@ def render_pages(
     scale: float,
     max_pages: int | None,
     extract_images: bool = False,
+    inspection_mode: str = "custom",
 ) -> dict:
     fitz = import_fitz()
     doc = fitz.open(pdf_path)
@@ -483,6 +653,8 @@ def render_pages(
     for page_index in range(limit):
         page = doc[page_index]
         text = page.get_text("text").strip()
+        text_blocks = extract_text_blocks(page)
+        model_candidates = extract_model_candidates(text)
         images = page.get_images(full=True)
         if not text:
             image_only_pages += 1
@@ -492,11 +664,20 @@ def render_pages(
         embedded_images = extract_page_images(fitz, doc, page, page_index, images_dir) if extract_images else []
         visual_candidates = []
         if not text and is_probably_full_page_image(page.rect.width, page.rect.height, embedded_images):
-            visual_candidates = detect_visual_product_candidates(page_path, candidates_dir, page_index + 1)
+            candidate_source = full_page_candidate_source(
+                page_path,
+                page.rect.width,
+                page.rect.height,
+                embedded_images,
+            )
+            visual_candidates = detect_visual_product_candidates(candidate_source, candidates_dir, page_index + 1)
         page_summaries.append(
             {
                 "page": page_index + 1,
                 "text_length": len(text),
+                "text_blocks": text_blocks,
+                "model_candidates": model_candidates,
+                "default_product_entity": bool(text_blocks or model_candidates),
                 "image_count": len(images),
                 "embedded_images": embedded_images,
                 "visual_candidates": visual_candidates,
@@ -506,10 +687,16 @@ def render_pages(
 
     result = {
         "pdf": str(pdf_path),
+        "inspection_mode": inspection_mode,
+        "render_scale": scale,
         "page_count": doc.page_count,
         "rendered_count": limit,
         "image_only_pages": image_only_pages,
         "is_scanned_or_image_pdf": image_only_pages >= max(1, limit * 0.8),
+        "product_entity_policy": {
+            "default": "one_page_one_product",
+            "note": "Use page text/model evidence to draft product entities; merge repeated models across pages.",
+        },
         "pages_dir": str(pages_dir),
         "embedded_images_dir": str(images_dir) if extract_images else "",
         "visual_candidates_dir": str(candidates_dir),
@@ -535,6 +722,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also export embedded PDF images when the source has copy-pasted product images.",
     )
+    parser.add_argument(
+        "--inspection-mode",
+        default="custom",
+        choices=["quick", "final", "custom"],
+        help="Label the inspection result as quick, final, or custom.",
+    )
     return parser
 
 
@@ -547,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
         args.scale,
         args.max_pages,
         args.extract_images,
+        args.inspection_mode,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

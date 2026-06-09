@@ -34,9 +34,11 @@
 - 商品主表只写 `Sheet1`，但必须保留 `Sheet2`、`Sheet3`。
 - 商品图片必须嵌入 Excel，从 G 列开始，同一商品多张图放同一行 G/H/I...。
 - 不要用图片路径或链接代替嵌入图片。
+- 商品描述必须是中文；英文或其他外文资料要先翻译成中文，只保留材料缩写、国际单位和认证缩写。
 - 不要按页数、图片数量或展示大图数量创建商品。
 - 展示页、场景图、营销图、封面、目录、背景图默认不作为商品实体。
 - 图片不得带相邻产品残边、页眉页脚、参数文字、按钮、边框、水印或背景边角料。
+- PDF 报价表/表格清单中一眼可确认是商品行图片列的原始商品图例外：必须写 `source_type: "pdf_table_cell_image"`，并保留 `source_row`、`source_col` 或 `source_cell` 表格证据；图片内部商品文字、尺寸标注、轻微水印或标签可进入复核，但不得把整页表格截图、外层表格线或相邻行列裁进商品图。
 - 价格默认留空，除非用户明确要求保留或计算。
 - 不确定的信息留空或写入交付说明，不要虚构。
 
@@ -47,8 +49,13 @@
 ```powershell
 .\run_catalog_tool.ps1 self-test
 .\run_catalog_tool.ps1 install-deps
+.\run_catalog_tool.ps1 inspect-pdf-quick -Pdf "D:\work\catalog.pdf" -OutDir "D:\work\pdf-quick"
+.\run_catalog_tool.ps1 inspect-pdf-final -Pdf "D:\work\catalog.pdf" -OutDir "D:\work\pdf-final"
 .\run_catalog_tool.ps1 inspect-pdf -Pdf "D:\work\catalog.pdf" -OutDir "D:\work\pdf-inspect" -Scale 3 -ExtractImages
+.\run_catalog_tool.ps1 excel-to-json -Excel "D:\work\quote.xlsx" -OutDir "D:\work\quote-inspect" -Out "D:\work\products.json" -Prefix "quote"
+.\run_catalog_tool.ps1 extract-excel-images -Excel "D:\work\quote.xlsx" -OutDir "D:\work\excel-images" -Prefix "quote"
 .\run_catalog_tool.ps1 review -InputJson "D:\work\products.json"
+.\run_catalog_tool.ps1 validate -InputJson "D:\work\products.json"
 .\run_catalog_tool.ps1 generate -InputJson "D:\work\products.json" -SourceName "客户资料" -OutDir "D:\work\out"
 ```
 

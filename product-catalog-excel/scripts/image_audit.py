@@ -13,6 +13,22 @@ MAX_BLANK_EDGE_RATIO = 0.97
 MIN_CONTENT_BBOX_RATIO = 0.08
 
 
+def image_file_signature(image_path: Path) -> dict[str, int]:
+    stat = image_path.stat()
+    return {
+        "file_size": int(stat.st_size),
+        "mtime_ns": int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))),
+    }
+
+
+def audit_cache_entry_is_fresh(image_path: Path, cached: dict[str, Any]) -> bool:
+    try:
+        signature = image_file_signature(image_path)
+    except OSError:
+        return False
+    return all(int(cached.get(key, -1)) == value for key, value in signature.items())
+
+
 def _clean_text(value: Any) -> str:
     if value is None:
         return ""
@@ -79,11 +95,13 @@ def audit_image(image_path: Path) -> dict[str, Any]:
         width, height = image.size
         flags = audit_dimensions(width, height)
         flags.extend(audit_visual_content(image))
+    signature = image_file_signature(image_path)
     return {
         "path": str(image_path),
         "width": width,
         "height": height,
         "flags": flags,
+        **signature,
     }
 
 
